@@ -1,17 +1,39 @@
-# ================================================
-# СКОПИРУЙТЕ И ИЗМЕНИТЕ 2 СТРОКИ!
-# ================================================
 name: Deploy
 
+# Builds the image and pushes it to ghcr.io with the token GitHub gives to each run. There are no keys of the server here:
+# the server looks for a new image by itself (Flux, once a minute) and starts it.
+# How it runs (address, memory, env): senior-script-kiddie-k3s, clusters/sskd/apps/gis.yaml.
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}/app
 
 jobs:
-  deploy:
-    uses: etozhealkhipce/senior-script-kiddie-k3s/.github/workflows/deploy-app.yml@main
-    with:
-      app_name: gis           # <-- ИЗМЕНИТЕ
-      app_host: gis.sskd.tech # <-- ИЗМЕНИТЕ (удалите если не нужен ingress)
-      app_secrets: "OPENAI_API_KEY"
-    secrets: inherit
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and push the image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null 2>&1
+          docker buildx create --use --driver docker-container >/dev/null
+          docker buildx build --cache-from "type=registry,ref=$IMAGE:buildcache" --cache-to "type=registry,ref=$IMAGE:buildcache,mode=max" \
+            -t "$IMAGE:main-$(date +%s)-${GITHUB_SHA::7}" --push .
