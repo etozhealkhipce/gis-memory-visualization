@@ -1,7 +1,41 @@
 export const dynamic = 'force-dynamic';
 
 import { NextRequest, NextResponse } from "next/server";
+import { RateLimiterMemory } from "rate-limiter-flexible";
+import { z } from "zod";
 import { MemoryNode } from "@/lib/types";
+
+// The route is public and every call costs money: what it takes is bounded, and so is how often
+const bodySchema = z.object({
+  question: z.string().min(1).max(1000),
+  memories: z
+    .array(
+      z.looseObject({
+        id: z.string().max(100),
+        title: z.string().max(300),
+        content: z.string().max(2000),
+        status: z.string().max(30),
+        trustScore: z.number(),
+      })
+    )
+    .max(50),
+});
+const perVisitor = new RateLimiterMemory({ points: 20, duration: 60 });
+const perDay = new RateLimiterMemory({ points: 1000, duration: 24 * 60 * 60 });
+
+/** the address the ingress saw: the last one, the rest is what the client wrote */
+const visitor = (request: NextRequest) =>
+  request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() || "unknown";
+
+const withinLimits = async (request: NextRequest) => {
+  try {
+    await perVisitor.consume(visitor(request));
+    await perDay.consume("all");
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const SYSTEM_PROMPT = `Ты AI ассистент с системой памяти. 
 Отвечай на основе предоставленного контекста памяти.
@@ -56,19 +90,21 @@ function generateMockResponse(question: string, memories: MemoryNode[]): string 
 
 export async function POST(request: NextRequest) {
   try {
-    const { question, memories } = await request.json();
-    
-    if (!question || !memories) {
+    const body = bodySchema.safeParse(await request.json().catch(() => null));
+
+    if (!body.success) {
       return NextResponse.json(
-        { error: "Missing question or memories" },
+        { error: "Missing, wrong or too long question or memories" },
         { status: 400 }
       );
     }
+    const question = body.data.question;
+    const memories = body.data.memories as unknown as MemoryNode[];
 
     const apiKey = process.env.OPENAI_API_KEY;
     
-    // If no API key, return mock response
-    if (!apiKey) {
+    // Without an API key, or over the limits, return mock response
+    if (!apiKey || !(await withinLimits(request))) {
       const mockResponse = generateMockResponse(question, memories);
       return NextResponse.json({ 
         content: mockResponse,
